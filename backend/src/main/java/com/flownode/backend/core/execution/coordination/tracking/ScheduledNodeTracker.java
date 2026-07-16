@@ -1,46 +1,37 @@
 package com.flownode.backend.core.execution.coordination.tracking;
 
-import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Tracks nodes that have already been scheduled for execution.
  *
- * <p>This component prevents duplicate scheduling of the same node,
- * especially when multiple parent branches converge into a join node.
+ * <p>Uses ConcurrentHashMap.newKeySet() for thread-safe operation
+ * when multiple node threads concurrently try to schedule children
+ * of a fan-out node.
  *
- * <p>Future versions will evolve this tracker into a thread-safe
- * implementation for parallel execution.
+ * <p>The key contract: markScheduled() returns true only for the
+ * first caller — this is how concurrent fan-in join scheduling is
+ * deduplicated without locks.
  *
- * <p>Responsibilities:
- * <ul>
- *     <li>Prevent duplicate node scheduling.</li>
- *     <li>Support join synchronization.</li>
- *     <li>Prepare for concurrent DAG execution.</li>
- * </ul>
- *
- * @since 2.0
+ * @since 3.1 — concurrent-safe
  */
 public class ScheduledNodeTracker {
 
-    private final Set<String> scheduledNodes = new HashSet<>();
+    private final Set<String> scheduledNodes = ConcurrentHashMap.newKeySet();
 
-    /**
-     * Returns true if the node has already been scheduled.
-     *
-     * @param nodeId node identifier
-     * @return true if already scheduled
-     */
     public boolean isScheduled(String nodeId) {
         return scheduledNodes.contains(nodeId);
     }
 
     /**
-     * Marks a node as scheduled.
+     * Atomically marks a node as scheduled.
      *
      * @param nodeId node identifier
+     * @return true if this is the first time the node was scheduled
+     *         (i.e., the caller won the race and should enqueue it)
      */
-    public void markScheduled(String nodeId) {
-        scheduledNodes.add(nodeId);
+    public boolean markScheduled(String nodeId) {
+        return scheduledNodes.add(nodeId);
     }
 }

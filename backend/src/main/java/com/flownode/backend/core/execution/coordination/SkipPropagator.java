@@ -11,59 +11,38 @@ import com.flownode.backend.core.workflow.Workflow;
  *
  * <p>A node is marked SKIPPED only when ALL of the following hold:
  * <ol>
- *     <li>Every parent node has reached a terminal state
- *         (COMPLETED, FAILED, or SKIPPED).</li>
+ *     <li>Every parent node has reached a terminal state (COMPLETED, FAILED, SKIPPED).</li>
  *     <li>The node was never scheduled for execution on the active path.</li>
  * </ol>
  *
- * <h2>Algorithm — iterative worklist (BFS)</h2>
+ * <p>Fix 3 — concurrent safety of allParentsTerminal + setNodeState:
+ * In the concurrent executor, two node threads on opposite skipped branches
+ * can both call propagateSkip() simultaneously. Both may pass
+ * allParentsTerminal() and both call setNodeState(SKIPPED) on the same
+ * convergence join node. ConcurrentHashMap makes the write itself safe,
+ * but the check-then-act sequence is not atomic.
  *
- * <p>The previous implementation used a single-pass recursive DFS. That
- * approach fails for DAG join nodes: when a join has two parents on the
- * same skipped branch, the DFS reaches the join via the first parent,
- * finds the second parent not yet SKIPPED, and returns — with no mechanism
- * to re-evaluate the join once the second parent later transitions to SKIPPED.
+ * <p>Fix: the check and the state transition are wrapped in a synchronized
+ * block keyed on the node's interned String. This ensures only one thread
+ * can evaluate + transition a given node at a time, while threads working
+ * on different nodes do not block each other (String.intern() gives a
+ * unique monitor per nodeId).
  *
- * <p>The fix replaces recursion with a {@link SkipWorklist}. When a node is
- * successfully marked SKIPPED, all its children are enqueued for
- * re-evaluation. The loop continues until no candidates remain. Because
- * children are re-enqueued each time a new parent resolves, join nodes are
- * evaluated as many times as needed — once per parent that transitions to
- * SKIPPED — and will eventually satisfy the all-parents-terminal check.
- *
- * <h2>Interaction with the execution path</h2>
- *
- * <p>A node that was scheduled for execution via {@code ScheduledNodeTracker}
- * must never be overridden to SKIPPED, even if some of its parents happen to
- * be on a skipped branch. The {@code scheduledNodeTracker} check enforces this.
- *
- * @since 3.0
+ * @since 3.1
  */
 public class SkipPropagator {
 
     private final ScheduledNodeTracker scheduledNodeTracker;
 
-    /**
-     * Constructs a SkipPropagator.
-     *
-     * @param scheduledNodeTracker tracker that records nodes already
-     *                             enqueued for active execution — these
-     *                             must never be marked SKIPPED
-     */
     public SkipPropagator(ScheduledNodeTracker scheduledNodeTracker) {
         this.scheduledNodeTracker = scheduledNodeTracker;
     }
 
     /**
-     * Propagates SKIPPED state starting from {@code seedNodeId},
-     * using an iterative worklist to correctly handle DAG joins.
+     * Propagates SKIPPED state starting from seedNodeId using an
+     * iterative BFS worklist.
      *
-     * <p>The seed is the immediate child of the non-taken condition
-     * branch edge. From there, the worklist expands through all
-     * reachable descendants, marking each eligible node SKIPPED and
-     * enqueuing its children for subsequent evaluation.
-     *
-     * @param seedNodeId the first node on the non-taken branch
+     * @param seedNodeId first node on the non-taken branch
      * @param workflow   workflow definition
      * @param context    execution context holding per-node states
      */
@@ -79,30 +58,32 @@ public class SkipPropagator {
 
             String nodeId = worklist.poll();
 
-            // Already resolved — still propagate to children in case
-            // they were enqueued before this node was marked SKIPPED
-            // and haven't been evaluated yet.
-            if (context.getNodeState(nodeId) == NodeState.SKIPPED) {
-                enqueueChildren(nodeId, workflow, worklist);
-                continue;
-            }
+            // FIX 3: synchronize on interned nodeId so concurrent SkipPropagator
+            // instances running on different threads cannot simultaneously evaluate
+            // and transition the same convergence join node.
+            synchronized (nodeId.intern()) {
 
-            // A node on the active execution path must never be skipped,
-            // regardless of what its sibling parents are doing.
-            if (scheduledNodeTracker.isScheduled(nodeId)) {
-                continue;
-            }
+                // Already SKIPPED — just propagate to children
+                if (context.getNodeState(nodeId) == NodeState.SKIPPED) {
+                    enqueueChildren(nodeId, workflow, worklist);
+                    continue;
+                }
 
-            // A join node is only eligible when every one of its parents
-            // has reached a terminal state. If any parent is still
-            // non-terminal, do nothing — that parent is itself somewhere
-            // in the skipped subtree and will re-enqueue this node once
-            // it eventually transitions to SKIPPED.
-            if (!allParentsTerminal(nodeId, workflow, context)) {
-                continue;
-            }
+                // Active execution path — never override to SKIPPED
+                if (scheduledNodeTracker.isScheduled(nodeId)) {
+                    continue;
+                }
 
-            context.setNodeState(nodeId, NodeState.SKIPPED);
+                // Join gate: all parents must be terminal before we skip this node.
+                // If any parent is still pending, it will eventually become SKIPPED
+                // and re-enqueue this node via enqueueChildren().
+                if (!allParentsTerminal(nodeId, workflow, context)) {
+                    continue;
+                }
+
+                context.setNodeState(nodeId, NodeState.SKIPPED);
+
+            } // end synchronized — release lock before enqueuing children
 
             enqueueChildren(nodeId, workflow, worklist);
         }
@@ -112,15 +93,6 @@ public class SkipPropagator {
     // Helpers
     // ----------------------------------------------------------------
 
-    /**
-     * Returns {@code true} if every parent of {@code nodeId} is in a
-     * terminal state: COMPLETED, FAILED, or SKIPPED.
-     *
-     * <p>A node with no parents (e.g. the start node) trivially satisfies
-     * this condition — {@code allMatch} over an empty set is {@code true}.
-     * In practice the start node is never a skip candidate, but the logic
-     * is safe regardless.
-     */
     private boolean allParentsTerminal(
             String nodeId,
             Workflow workflow,
@@ -131,26 +103,15 @@ public class SkipPropagator {
                 return false;
             }
         }
-
         return true;
     }
 
-    /**
-     * Returns {@code true} if {@code state} is a terminal node state.
-     *
-     * <p>Terminal states are those from which a node will not transition
-     * further: COMPLETED, FAILED, and SKIPPED.
-     */
     private boolean isTerminal(NodeState state) {
         return state == NodeState.COMPLETED
                 || state == NodeState.FAILED
                 || state == NodeState.SKIPPED;
     }
 
-    /**
-     * Enqueues all direct children of {@code nodeId} into the worklist
-     * so they are re-evaluated in the next loop iteration.
-     */
     private void enqueueChildren(
             String nodeId,
             Workflow workflow,

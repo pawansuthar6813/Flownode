@@ -12,31 +12,22 @@ import com.flownode.backend.core.workflow.Workflow;
 import java.util.Queue;
 
 /**
- * Responsible for routing workflow execution after a node
- * has successfully completed.
+ * Routes workflow execution after a node has successfully completed.
  *
- * <p>This component determines which child nodes become
- * eligible for execution based on the current node type.
- *
- * <p>Current routing strategies:
+ * <p>Updated in 3.1 for concurrent safety:
  * <ul>
- *     <li>Normal routing</li>
- *     <li>Condition routing</li>
+ *     <li>{@code scheduleChildNode} now uses the atomic
+ *         {@link ScheduledNodeTracker#markScheduled} which returns
+ *         {@code true} only for the first caller — eliminating the
+ *         check-then-act race condition that existed when
+ *         {@code isScheduled()} and {@code markScheduled()} were
+ *         two separate calls.</li>
+ *     <li>The {@code readyQueue} parameter is a {@link Queue} —
+ *         callers pass a {@link java.util.concurrent.BlockingQueue}
+ *         at runtime, whose {@code offer()} is thread-safe.</li>
  * </ul>
  *
- * <p>Future versions may support additional routing
- * strategies such as switch, event and parallel gateways.
- *
- * <p>Note on {@link SkipPropagator}: the propagator requires a
- * {@link ScheduledNodeTracker} that is scoped to the current workflow
- * run. Because {@code ScheduledNodeTracker} is created fresh per
- * execution inside {@link com.flownode.backend.core.execution.engine.WorkflowExecutor},
- * a new {@code SkipPropagator} is instantiated per {@code routeCondition}
- * call rather than held as a shared field. This keeps the propagator
- * correctly bound to the live tracker without requiring the executor
- * to rebuild the router on every run.
- *
- * @since 3.0
+ * @since 3.1
  */
 public class NodeRouter {
 
@@ -49,11 +40,11 @@ public class NodeRouter {
     /**
      * Routes execution from the specified node.
      *
-     * @param currentNode          current node
+     * @param currentNode          completed node
      * @param workflow             workflow definition
      * @param context              workflow execution context
      * @param scheduledNodeTracker scheduled node tracker for this run
-     * @param readyQueue           execution queue
+     * @param readyQueue           execution queue (thread-safe BlockingQueue at runtime)
      */
     public void route(
             Node currentNode,
@@ -65,29 +56,18 @@ public class NodeRouter {
         switch (currentNode.getNodeType()) {
 
             case CONDITION:
-                routeCondition(
-                        currentNode,
-                        workflow,
-                        context,
-                        scheduledNodeTracker,
-                        readyQueue
-                );
+                routeCondition(currentNode, workflow, context, scheduledNodeTracker, readyQueue);
                 break;
 
             default:
-                routeNormal(
-                        currentNode,
-                        workflow,
-                        context,
-                        scheduledNodeTracker,
-                        readyQueue
-                );
+                routeNormal(currentNode, workflow, context, scheduledNodeTracker, readyQueue);
         }
     }
 
-    /**
-     * Routes execution through a normal workflow transition.
-     */
+    // ----------------------------------------------------------------
+    // Normal routing
+    // ----------------------------------------------------------------
+
     private void routeNormal(
             Node currentNode,
             Workflow workflow,
@@ -101,26 +81,14 @@ public class NodeRouter {
                 continue;
             }
 
-            scheduleChildNode(
-                    edge.getTargetNodeId(),
-                    workflow,
-                    context,
-                    scheduledNodeTracker,
-                    readyQueue
-            );
+            scheduleChildNode(edge.getTargetNodeId(), workflow, context, scheduledNodeTracker, readyQueue);
         }
     }
 
-    /**
-     * Routes execution through a condition node.
-     *
-     * <p>The branch matching the evaluated condition is scheduled for
-     * execution. The opposite branch is handed to a fresh
-     * {@link SkipPropagator} — constructed with the current run's
-     * {@code scheduledNodeTracker} — which iteratively marks all
-     * reachable nodes on that branch as SKIPPED, correctly handling
-     * DAG join nodes that have multiple parents on the skipped branch.
-     */
+    // ----------------------------------------------------------------
+    // Condition routing
+    // ----------------------------------------------------------------
+
     private void routeCondition(
             Node currentNode,
             Workflow workflow,
@@ -128,45 +96,42 @@ public class NodeRouter {
             ScheduledNodeTracker scheduledNodeTracker,
             Queue<String> readyQueue) {
 
-        // Bind the propagator to this run's tracker.
+        // Fresh propagator bound to this run's tracker
         SkipPropagator skipPropagator = new SkipPropagator(scheduledNodeTracker);
 
-        boolean decision =
-                context.getConditionResult(currentNode.getNodeId());
+        boolean decision = context.getConditionResult(currentNode.getNodeId());
 
         for (Edge edge : workflow.getOutgoingEdges(currentNode.getNodeId())) {
 
             boolean shouldFollow =
-                    (decision &&
-                            edge.getTransitionType() == TransitionType.CONDITION_TRUE)
-                            ||
-                            (!decision &&
-                                    edge.getTransitionType() == TransitionType.CONDITION_FALSE);
+                    (decision  && edge.getTransitionType() == TransitionType.CONDITION_TRUE)
+                            || (!decision && edge.getTransitionType() == TransitionType.CONDITION_FALSE);
 
             if (!shouldFollow) {
-
-                skipPropagator.propagateSkip(
-                        edge.getTargetNodeId(),
-                        workflow,
-                        context
-                );
-
+                skipPropagator.propagateSkip(edge.getTargetNodeId(), workflow, context);
                 continue;
             }
 
-            scheduleChildNode(
-                    edge.getTargetNodeId(),
-                    workflow,
-                    context,
-                    scheduledNodeTracker,
-                    readyQueue
-            );
+            scheduleChildNode(edge.getTargetNodeId(), workflow, context, scheduledNodeTracker, readyQueue);
         }
     }
 
+    // ----------------------------------------------------------------
+    // Schedule helper — atomic, race-condition-free
+    // ----------------------------------------------------------------
+
     /**
-     * Schedules a child node if it is ready for execution
-     * and has not already been scheduled.
+     * Schedules a child node for execution if:
+     * <ol>
+     *     <li>All its parents have resolved (join gate).</li>
+     *     <li>It has not already been scheduled (duplicate prevention).</li>
+     * </ol>
+     *
+     * <p>The duplicate check uses {@link ScheduledNodeTracker#markScheduled}
+     * which atomically adds and returns {@code true} only for the winning
+     * thread. This replaces the old two-step {@code isScheduled()} /
+     * {@code markScheduled()} pattern which had a TOCTOU race under
+     * concurrent execution.
      */
     private void scheduleChildNode(
             String childNodeId,
@@ -175,20 +140,13 @@ public class NodeRouter {
             ScheduledNodeTracker scheduledNodeTracker,
             Queue<String> readyQueue) {
 
-        if (!joinReadinessEvaluator.isReady(
-                childNodeId,
-                workflow,
-                context)) {
-
+        if (!joinReadinessEvaluator.isReady(childNodeId, workflow, context)) {
             return;
         }
 
-        if (scheduledNodeTracker.isScheduled(childNodeId)) {
-            return;
+        // Atomic: only the first thread to win markScheduled() enqueues the node
+        if (scheduledNodeTracker.markScheduled(childNodeId)) {
+            readyQueue.offer(childNodeId);
         }
-
-        scheduledNodeTracker.markScheduled(childNodeId);
-
-        readyQueue.offer(childNodeId);
     }
 }

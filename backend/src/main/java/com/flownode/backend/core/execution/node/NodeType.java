@@ -46,6 +46,8 @@ public enum NodeType {
     /**
      * Suspends execution for a specified duration.
      */
-    DELAY
+    DELAY,
+
+    FALLBACK
 
 }
