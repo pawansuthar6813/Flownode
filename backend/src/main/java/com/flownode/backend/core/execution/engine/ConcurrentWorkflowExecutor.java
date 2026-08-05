@@ -2,129 +2,104 @@ package com.flownode.backend.core.execution.engine;
 
 import com.flownode.backend.core.execution.coordination.JoinReadinessEvaluator;
 import com.flownode.backend.core.execution.routing.NodeRouter;
+import com.flownode.backend.core.observability.ObservabilityRegistry;
+import com.flownode.backend.core.persistence.SnapshotManager;
+import com.flownode.backend.core.persistence.WorkflowModels.WorkflowSnapshot;
+import com.flownode.backend.core.state.NodeState;
 import com.flownode.backend.core.workflow.Workflow;
+import com.flownode.backend.core.workflow.WorkflowRegistry;
 import com.flownode.backend.core.workflow.validation.WorkflowValidator;
 
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Workflow-level concurrency: runs multiple workflows simultaneously,
- * each in its own thread from a shared thread pool.
- *
- * <p>This is the first level of multithreading:
- * <ul>
- *     <li>One thread per workflow execution.</li>
- *     <li>Multiple workflows run in parallel across the pool.</li>
- *     <li>Node execution inside each workflow is delegated to
- *         {@link ConcurrentNodeExecutor}, which handles the second
- *         level of parallelism (parallel nodes within one workflow).</li>
- * </ul>
- *
- * <p>Usage:
- * <pre>
- *     ConcurrentWorkflowExecutor executor = ConcurrentWorkflowExecutor.create(8);
- *
- *     CompletableFuture&lt;Void&gt; f1 = executor.submit(workflow1);
- *     CompletableFuture&lt;Void&gt; f2 = executor.submit(workflow2);
- *
- *     CompletableFuture.allOf(f1, f2).join(); // wait for both
- *
- *     executor.shutdown();
- * </pre>
- *
- * @since 3.1
- */
 public class ConcurrentWorkflowExecutor {
-
-    // Thread pool for running multiple workflows concurrently
     private final ExecutorService workflowThreadPool;
-
-    // The single-workflow executor that handles node-level parallelism
     private final ConcurrentNodeExecutor concurrentNodeExecutor;
-
     private final WorkflowValidator workflowValidator;
+    private final SnapshotManager snapshotManager;
+    private final WorkflowRegistry workflowRegistry;
+    private EngineServices engineServices; // Passed down to contexts
 
-    /**
-     * @param workflowThreadPool    pool used to run each workflow in its own thread
-     * @param concurrentNodeExecutor handles parallel node execution inside a workflow
-     * @param workflowValidator      validates workflow structure before execution
-     */
     public ConcurrentWorkflowExecutor(
             ExecutorService workflowThreadPool,
             ConcurrentNodeExecutor concurrentNodeExecutor,
-            WorkflowValidator workflowValidator) {
-
-        this.workflowThreadPool    = workflowThreadPool;
+            WorkflowValidator workflowValidator,
+            SnapshotManager snapshotManager,
+            WorkflowRegistry workflowRegistry) {
+        this.workflowThreadPool = workflowThreadPool;
         this.concurrentNodeExecutor = concurrentNodeExecutor;
-        this.workflowValidator      = workflowValidator;
+        this.workflowValidator = workflowValidator;
+        this.snapshotManager = snapshotManager;
+        this.workflowRegistry = workflowRegistry;
     }
 
-    /**
-     * Creates a ready-to-use ConcurrentWorkflowExecutor.
-     *
-     * @param workflowParallelism max number of workflows running simultaneously
-     * @param nodeParallelism     max threads used for parallel nodes inside one workflow
-     */
-    public static ConcurrentWorkflowExecutor create(
-            int workflowParallelism,
-            int nodeParallelism) {
-
+    public static ConcurrentWorkflowExecutor create(int workflowParallelism, int nodeParallelism,
+                                                    SnapshotManager snapshotManager, WorkflowRegistry registry,
+                                                    ObservabilityRegistry obs) {
         return new ConcurrentWorkflowExecutor(
                 Executors.newFixedThreadPool(workflowParallelism),
                 new ConcurrentNodeExecutor(
-                        new NodeExecutor(),
+                        new NodeExecutor(snapshotManager),
                         new NodeRouter(new JoinReadinessEvaluator()),
-                        nodeParallelism
+                        nodeParallelism,
+                        snapshotManager,
+                        obs
                 ),
-                new WorkflowValidator()
+                new WorkflowValidator(),
+                snapshotManager,
+                registry
         );
     }
 
-    /**
-     * Convenience factory with sensible defaults:
-     * workflow parallelism = available CPUs,
-     * node parallelism     = available CPUs * 2.
-     */
-    public static ConcurrentWorkflowExecutor create() {
-        int cpus = Runtime.getRuntime().availableProcessors();
-        return create(cpus, cpus * 2);
+    public void setEngineServices(EngineServices engineServices) {
+        this.engineServices = engineServices;
     }
 
-    /**
-     * Submits a workflow for asynchronous execution.
-     *
-     * <p>Validation runs on the calling thread before the workflow
-     * is handed to the pool — so invalid workflows fail fast without
-     * consuming a pool thread.
-     *
-     * @param workflow workflow to execute
-     * @return future that completes when the workflow finishes,
-     *         or completes exceptionally if execution fails
-     */
     public CompletableFuture<Void> submit(Workflow workflow) {
-
-        // Validate on caller thread — fast, cheap, fails early
         workflowValidator.validate(workflow);
-
+        workflowRegistry.register(workflow);
         return CompletableFuture.runAsync(
-                () -> concurrentNodeExecutor.execute(workflow),
+                () -> concurrentNodeExecutor.execute(workflow, engineServices),
+                workflowThreadPool
+        );
+    }
+
+    public CompletableFuture<Void> resume(Workflow workflow, WorkflowSnapshot snapshot) {
+        workflowValidator.validate(workflow);
+        workflowRegistry.register(workflow);
+        return CompletableFuture.runAsync(
+                () -> concurrentNodeExecutor.resume(workflow, snapshot, engineServices),
                 workflowThreadPool
         );
     }
 
     /**
-     * Blocks until the supplied workflows all complete.
-     *
-     * <p>Shorthand for submitting many and waiting:
-     * <pre>
-     *     executor.executeAll(wf1, wf2, wf3);
-     * </pre>
-     *
-     * @param workflows workflows to execute in parallel
+     * Triggered by Time or Event Services to wake a hibernated workflow.
      */
+    public void receiveWakeup(String workflowId, String nodeId, Map<String, Object> payload) {
+        Workflow workflow = workflowRegistry.get(workflowId);
+        if (workflow == null) throw new IllegalArgumentException("Unknown workflow in registry: " + workflowId);
+
+        WorkflowSnapshot snapshot = snapshotManager.getPersistence().loadSnapshot(workflowId);
+        if (snapshot == null) throw new IllegalArgumentException("No durable snapshot found for: " + workflowId);
+
+        // Inject wakeup flag to prevent infinite loops
+        snapshot.getContextData().put(nodeId + "_woken_up", true);
+        if (payload != null) {
+            snapshot.getContextData().putAll(payload);
+        }
+
+        // Transition state from WAITING to READY so resume() enqueues it
+        snapshot.getNodeStates().put(nodeId, NodeState.READY);
+
+        System.out.println("Asynchronous Wakeup Triggered -> Workflow: " + workflowId + " | Resuming Node: " + nodeId);
+        resume(workflow, snapshot);
+    }
+
     public void executeAll(Workflow... workflows) {
         CompletableFuture<?>[] futures = new CompletableFuture[workflows.length];
         for (int i = 0; i < workflows.length; i++) {
@@ -133,10 +108,6 @@ public class ConcurrentWorkflowExecutor {
         CompletableFuture.allOf(futures).join();
     }
 
-    /**
-     * Shuts down the workflow thread pool gracefully.
-     * Waits up to 60 seconds for in-flight workflows to finish.
-     */
     public void shutdown() {
         workflowThreadPool.shutdown();
         try {

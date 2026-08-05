@@ -48,6 +48,12 @@ public enum NodeType {
      */
     DELAY,
 
-    FALLBACK
+    FALLBACK,
+
+    SIGNAL,
+    
+    AI_TOOL,
+    
+    AI_DECISION
 
 }

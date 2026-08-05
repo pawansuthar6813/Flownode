@@ -1,6 +1,7 @@
 package com.flownode.backend.core.execution.node;
 
 import com.flownode.backend.core.exception.NodeExecutionException;
+import com.flownode.backend.core.exception.SuspendExecutionException;
 import com.flownode.backend.core.execution.config.RetryConfig;
 import com.flownode.backend.core.execution.config.TimeoutConfig;
 import com.flownode.backend.core.execution.context.WorkflowExecutionContext;
@@ -31,6 +32,8 @@ public abstract class BaseNode implements Node {
             context.recordExecution(nodeId);
             process(context);
             afterExecute(context);
+        } catch (SuspendExecutionException se) {
+            throw se; // Let this bubble up to trigger hibernation
         } catch (Exception e) {
             onFailure(context, e);
             throw new NodeExecutionException("Node execution failed : " + nodeId, e);

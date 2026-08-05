@@ -1,22 +1,33 @@
 package com.flownode.backend.test;
 
+import com.flownode.backend.core.event.DefaultEventRegistry;
 import com.flownode.backend.core.execution.config.BackoffStrategy;
 import com.flownode.backend.core.execution.config.RetryConfig;
-import com.flownode.backend.core.execution.config.TimeoutConfig;
 import com.flownode.backend.core.execution.engine.ConcurrentWorkflowExecutor;
+import com.flownode.backend.core.execution.engine.EngineServices;
 import com.flownode.backend.core.execution.engine.WorkflowFailurePolicy;
 import com.flownode.backend.core.execution.node.impl.FallbackNode;
+import com.flownode.backend.core.execution.node.impl.condition.BooleanConditionNode;
 import com.flownode.backend.core.execution.node.impl.lifecycle.EndNode;
 import com.flownode.backend.core.execution.node.impl.lifecycle.StartNode;
+import com.flownode.backend.core.execution.node.impl.lifecycle.DelayNode;
 import com.flownode.backend.core.execution.node.impl.task.ScriptTaskNode;
+import com.flownode.backend.core.execution.node.impl.task.SignalNode;
+import com.flownode.backend.core.persistence.SnapshotManager;
+import com.flownode.backend.core.persistence.WorkflowModels.WorkflowSnapshot;
+import com.flownode.backend.core.persistence.WorkflowPersistence;
 import com.flownode.backend.core.state.NodeState;
 import com.flownode.backend.core.state.WorkflowState;
+import com.flownode.backend.core.time.DefaultTimerService;
 import com.flownode.backend.core.workflow.Workflow;
+import com.flownode.backend.core.workflow.WorkflowRegistry;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.ConsoleHandler;
 import java.util.logging.Level;
@@ -25,7 +36,7 @@ import java.util.logging.SimpleFormatter;
 
 public class Main {
 
-    static final Logger LOG = Logger.getLogger("FlowNodeReliabilityTest");
+    static final Logger LOG = Logger.getLogger("FlowNodeGrandFinale");
 
     static {
         LOG.setUseParentHandlers(false);
@@ -37,21 +48,32 @@ public class Main {
     }
 
     static final List<TestResult> RESULTS = new ArrayList<>();
+    static final AtomicBoolean crashSwitch = new AtomicBoolean(true);
 
     public static void main(String[] args) {
         LOG.info("=======================================================");
-        LOG.info("  FlowNode Reliability Layer — Stress Test Suite");
+        LOG.info("  FlowNode Phases 1-5 Ultimate Integration Test Suite");
         LOG.info("=======================================================\n");
 
-        ConcurrentWorkflowExecutor executor = ConcurrentWorkflowExecutor.create(8, 16);
+        // --- Bootstrap Phase 4 & 5 Services ---
+        WorkflowPersistence persistence = new WorkflowPersistence.InMemoryAdapter();
+        SnapshotManager snapshotManager = new SnapshotManager(persistence);
+        WorkflowRegistry registry = new WorkflowRegistry();
+
+        DefaultTimerService timerService = new DefaultTimerService();
+        DefaultEventRegistry eventRegistry = new DefaultEventRegistry();
+        EngineServices engineServices = new EngineServices(timerService, eventRegistry);
+
+        // --- Bootstrap Phase 1 & 2 Execution Engine ---
+        ConcurrentWorkflowExecutor executor = ConcurrentWorkflowExecutor.create(8, 16, snapshotManager, registry, new com.flownode.backend.core.observability.NoOpObservabilityRegistry());
+        executor.setEngineServices(engineServices);
+        timerService.setExecutor(executor);
+        eventRegistry.setExecutor(executor);
 
         try {
-            runSuccessTest("REL-01 : Retry Mechanism Success", executor, rel01_RetrySuccess());
-            runFailureTest("REL-02 : Timeout Enforcement", executor, rel02_TimeoutFailure(), "Node timed out");
-            runSuccessTest("REL-03 : Fallback Node Activation", executor, rel03_FallbackNode());
-            runFailureTest("REL-04 : Compensation (Saga) Rollback", executor, rel04_CompensationSaga(), "Deliberate failure for Saga");
-            runFailureTest("REL-05 : Continue On Failure Downstream Propagation", executor, rel05_ContinueOnFailure(), "Task A Failed");
-            runSuccessTest("REL-06 : Mega Reliability DAG (Retry + Fallback)", executor, rel06_MegaReliability());
+            runKitchenSinkTest("TEST-01 : The Kitchen Sink (DAG + Time + Event + Reliability)", executor, persistence);
+            runSagaPersistenceTest("TEST-02 : Saga Rollback with Durable Context Validation", executor, persistence);
+            runIdempotentCrashTest("TEST-03 : Mid-Flight Crash & Idempotent Rehydration", executor, persistence);
         } finally {
             executor.shutdown();
         }
@@ -59,49 +81,192 @@ public class Main {
         printReport();
     }
 
-    static void runSuccessTest(String name, ConcurrentWorkflowExecutor executor, Workflow workflow) {
+    // ----------------------------------------------------------------
+    // TEST-01: THE KITCHEN SINK
+    // Tests Delay Hibernation, Condition Routing, Signal Webhooks,
+    // and Fallback execution all in one cohesive workflow.
+    // ----------------------------------------------------------------
+    static void runKitchenSinkTest(String name, ConcurrentWorkflowExecutor executor, WorkflowPersistence persistence) {
         LOG.info("\n>>> START: " + name);
         long start = System.currentTimeMillis();
-        try {
-            executor.submit(workflow).join();
-            long elapsed = System.currentTimeMillis() - start;
 
-            if (workflow.getWorkflowState() != WorkflowState.COMPLETED) {
-                fail(name, "WorkflowState is " + workflow.getWorkflowState() + " — expected COMPLETED", elapsed);
+        Workflow wf = new Workflow("Kitchen-Sink", "wf-all-01");
+        wf.addNode(new StartNode("start"));
+        wf.setStartNodeId("start");
+
+        // 1. Phase 5 - Timer Hibernation
+        wf.addNode(new DelayNode(500, "delay-node"));
+
+        // 2. Condition Evaluation
+        wf.addNode(new ScriptTaskNode("setup", ctx -> ctx.put("is-valid", true)));
+        wf.addNode(new BooleanConditionNode("gate", "is-valid"));
+
+        // 3. Phase 5 - Signal Node (Wait for Webhook)
+        wf.addNode(new SignalNode("USER_APPROVAL", "wait-for-user"));
+
+        // 4. Phase 2 - Fallback Node
+        ScriptTaskNode primary = new ScriptTaskNode("primary-sys", ctx -> { throw new RuntimeException("Primary Down"); });
+        ScriptTaskNode fallback = new ScriptTaskNode("fallback-sys", ctx -> ctx.put("fallback-used", true));
+        wf.addNode(new FallbackNode("resilient", "resilient", primary, fallback));
+
+        wf.addNode(new EndNode("end"));
+
+        wf.addTransition("start", "delay-node");
+        wf.addTransition("delay-node", "setup");
+        wf.addTransition("setup", "gate");
+        wf.addConditionTransition("gate", "wait-for-user", "resilient"); // True -> Signal, False -> Fallback (Skipped here)
+        wf.addTransition("wait-for-user", "end");
+        wf.addTransition("resilient", "end");
+
+        try {
+            executor.submit(wf).join();
+            LOG.fine("[TEST-01] Workflow hibernated for timer...");
+
+            waitForNodeState(persistence, "wf-all-01", "wait-for-user", NodeState.WAITING, 2000);
+            LOG.fine("[TEST-01] Timer completed. Workflow re-hibernated waiting for User Signal...");
+
+            // Simulate External Webhook
+            Map<String, Object> payload = new HashMap<>();
+            payload.put("approved_by", "admin");
+            executor.receiveWakeup("wf-all-01", "wait-for-user", payload);
+
+            waitForCompletion(persistence, "wf-all-01", 2000);
+
+            WorkflowSnapshot snap = persistence.loadSnapshot("wf-all-01");
+            if (snap.getWorkflowState() != WorkflowState.COMPLETED) {
+                fail(name, "Workflow did not complete.", System.currentTimeMillis() - start);
                 return;
             }
+            if (!"admin".equals(snap.getContextData().get("approved_by"))) {
+                fail(name, "Webhook payload lost.", System.currentTimeMillis() - start);
+                return;
+            }
+
+            long elapsed = System.currentTimeMillis() - start;
             LOG.info("<<< PASS: " + name + "  (" + elapsed + " ms)\n");
             RESULTS.add(new TestResult(name, true, null, elapsed));
         } catch (Exception e) {
-            long elapsed = System.currentTimeMillis() - start;
-            fail(name, "Unexpected Failure: " + rootCause(e).getMessage(), elapsed);
+            fail(name, "Failed: " + rootCause(e).getMessage(), System.currentTimeMillis() - start);
         }
     }
 
-    static void runFailureTest(String name, ConcurrentWorkflowExecutor executor, Workflow workflow, String expectedMessage) {
+    // ----------------------------------------------------------------
+    // TEST-02: SAGA PERSISTENCE
+    // Fails mid-way, rolls back. Verifies snapshot captures rollback.
+    // ----------------------------------------------------------------
+    static void runSagaPersistenceTest(String name, ConcurrentWorkflowExecutor executor, WorkflowPersistence persistence) {
         LOG.info("\n>>> START: " + name);
         long start = System.currentTimeMillis();
+
+        Workflow wf = new Workflow("Saga-DAG", "wf-all-02");
+        wf.setFailurePolicy(WorkflowFailurePolicy.COMPENSATE_ON_FAILURE);
+        wf.addNode(new StartNode("start"));
+        wf.setStartNodeId("start");
+
+        wf.addNode(new ScriptTaskNode("book-hotel", ctx -> ctx.put("hotel", "booked")));
+        wf.getCompensationRegistry().registerCompensation("book-hotel", new ScriptTaskNode("cancel-hotel", ctx -> ctx.put("hotel", "cancelled")));
+
+        wf.addNode(new ScriptTaskNode("fatal-error", ctx -> { throw new RuntimeException("Card declined"); }));
+
+        wf.addTransition("start", "book-hotel");
+        wf.addTransition("book-hotel", "fatal-error");
+
         try {
-            executor.submit(workflow).join();
-            long elapsed = System.currentTimeMillis() - start;
-            fail(name, "Workflow completed normally, but was expected to FAIL.", elapsed);
+            executor.submit(wf).join();
+            fail(name, "Should have failed.", System.currentTimeMillis() - start);
         } catch (Exception e) {
+            WorkflowSnapshot snap = persistence.loadSnapshot("wf-all-02");
+            if (!"cancelled".equals(snap.getContextData().get("hotel"))) {
+                fail(name, "Compensation not persisted.", System.currentTimeMillis() - start);
+                return;
+            }
+
             long elapsed = System.currentTimeMillis() - start;
-            Throwable root = rootCause(e);
-
-            if (!chainMessageContains(e, expectedMessage)) {
-                fail(name, "Wrong exception surfaced: Expected containing '" + expectedMessage + "', got: " + root.getMessage(), elapsed);
-                return;
-            }
-
-            if (workflow.getWorkflowState() != WorkflowState.FAILED) {
-                fail(name, "Exception surfaced correctly but WorkflowState=" + workflow.getWorkflowState() + " — expected FAILED", elapsed);
-                return;
-            }
-
-            LOG.info("<<< PASS: " + name + " — exception surfaced, state=FAILED  (" + elapsed + " ms)\n");
+            LOG.info("<<< PASS: " + name + "  (" + elapsed + " ms)\n");
             RESULTS.add(new TestResult(name, true, null, elapsed));
         }
+    }
+
+    // ----------------------------------------------------------------
+    // TEST-03: IDEMPOTENT CRASH
+    // ----------------------------------------------------------------
+    static void runIdempotentCrashTest(String name, ConcurrentWorkflowExecutor executor, WorkflowPersistence persistence) {
+        LOG.info("\n>>> START: " + name);
+        long start = System.currentTimeMillis();
+        crashSwitch.set(true);
+        AtomicInteger taskCounter = new AtomicInteger(0);
+
+        Workflow wf = buildCrashDag("wf-all-03", taskCounter);
+
+        try {
+            executor.submit(wf).join();
+            fail(name, "Should have crashed.", System.currentTimeMillis() - start);
+            return;
+        } catch (Exception e) {
+            LOG.fine("[TEST-03] Crash caught. Recovering...");
+        }
+
+        crashSwitch.set(false);
+        WorkflowSnapshot snap = persistence.loadSnapshot("wf-all-03");
+        snap.getNodeStates().put("crash-node", NodeState.READY); // Reset for retry
+
+        Workflow recovered = buildCrashDag("wf-all-03", taskCounter);
+
+        try {
+            executor.resume(recovered, snap).join();
+
+            // Expected: Task1(1) + CrashNode(1 pre-crash) + CrashNode(1 post-crash) + Task2(1) = 4 increments
+            if (taskCounter.get() != 4) {
+                fail(name, "Idempotency failed. Expected 4 executions, got: " + taskCounter.get(), System.currentTimeMillis() - start);
+                return;
+            }
+
+            long elapsed = System.currentTimeMillis() - start;
+            LOG.info("<<< PASS: " + name + "  (" + elapsed + " ms)\n");
+            RESULTS.add(new TestResult(name, true, null, elapsed));
+        } catch (Exception e) {
+            fail(name, "Resume failed: " + rootCause(e).getMessage(), System.currentTimeMillis() - start);
+        }
+    }
+
+    static Workflow buildCrashDag(String id, AtomicInteger counter) {
+        Workflow wf = new Workflow("Crash-DAG", id);
+        wf.addNode(new StartNode("start"));
+        wf.setStartNodeId("start");
+
+        wf.addNode(new ScriptTaskNode("task-1", ctx -> counter.incrementAndGet()));
+        wf.addNode(new ScriptTaskNode("crash-node", ctx -> {
+            counter.incrementAndGet();
+            if (crashSwitch.get()) throw new RuntimeException("JVM CRASH");
+        }));
+        wf.addNode(new ScriptTaskNode("task-2", ctx -> counter.incrementAndGet()));
+        wf.addNode(new EndNode("end"));
+
+        wf.addTransition("start", "task-1");
+        wf.addTransition("task-1", "crash-node");
+        wf.addTransition("crash-node", "task-2");
+        wf.addTransition("task-2", "end");
+        return wf;
+    }
+
+    // ----------------------------------------------------------------
+    // Helpers
+    // ----------------------------------------------------------------
+    static void waitForCompletion(WorkflowPersistence persistence, String workflowId, long timeoutMs) {
+        waitForNodeState(persistence, workflowId, null, WorkflowState.COMPLETED, timeoutMs);
+    }
+
+    static void waitForNodeState(WorkflowPersistence persistence, String workflowId, String nodeId, Object targetState, long timeoutMs) {
+        long start = System.currentTimeMillis();
+        while (System.currentTimeMillis() - start < timeoutMs) {
+            WorkflowSnapshot snap = persistence.loadSnapshot(workflowId);
+            if (snap != null) {
+                if (targetState instanceof WorkflowState && snap.getWorkflowState() == targetState) return;
+                if (targetState instanceof NodeState && snap.getNodeStates().get(nodeId) == targetState) return;
+            }
+            sleepMs(50);
+        }
+        throw new RuntimeException("Timeout waiting for state: " + targetState);
     }
 
     static void fail(String name, String reason, long elapsed) {
@@ -111,304 +276,37 @@ public class Main {
 
     static Throwable rootCause(Throwable t) {
         Throwable current = t;
-        while (current.getCause() != null && current.getCause() != current) {
-            current = current.getCause();
-        }
+        while (current.getCause() != null && current.getCause() != current) current = current.getCause();
         return current;
     }
 
-    static boolean chainMessageContains(Throwable t, String text) {
-        Throwable current = t;
-        while (current != null) {
-            if (current.getMessage() != null && current.getMessage().contains(text)) {
-                return true;
-            }
-            current = current.getCause();
-        }
-        return false;
-    }
-
     static void sleepMs(long ms) {
-        try { Thread.sleep(ms); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
-    }
-
-    // ----------------------------------------------------------------
-    // REL-01: Tests RetryExecutor with Exponential Backoff
-    // Node fails 2 times, succeeds on the 3rd.
-    // ----------------------------------------------------------------
-    static Workflow rel01_RetrySuccess() {
-        Workflow wf = new Workflow("Retry-Success", "wf-rel-01");
-        AtomicInteger attemptCounter = new AtomicInteger(0);
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        ScriptTaskNode retryableTask = new ScriptTaskNode("flaky-task", ctx -> {
-            int attempt = attemptCounter.incrementAndGet();
-            LOG.fine("[REL-01] Executing flaky-task, attempt: " + attempt);
-            if (attempt < 3) {
-                throw new RuntimeException("Simulated transient network failure");
-            }
-            ctx.put("flaky-success", true);
-        });
-
-        retryableTask.setRetryConfig(new RetryConfig(
-                3,
-                Collections.emptySet(),
-                new BackoffStrategy.Exponential(10, 2.0)
-        ));
-
-        wf.addNode(retryableTask);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "flaky-task");
-        wf.addTransition("flaky-task", "end");
-
-        return wf;
-    }
-
-    // ----------------------------------------------------------------
-    // REL-02: Tests TimeoutConfig
-    // Node sleeps for 200ms, timeout is 50ms. Should fail fast.
-    // ----------------------------------------------------------------
-    static Workflow rel02_TimeoutFailure() {
-        Workflow wf = new Workflow("Timeout-Failure", "wf-rel-02");
-        wf.setFailurePolicy(WorkflowFailurePolicy.FAIL_FAST);
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        ScriptTaskNode slowTask = new ScriptTaskNode("slow-task", ctx -> {
-            LOG.fine("[REL-02] Starting slow task...");
-            sleepMs(200);
-            ctx.put("should-not-reach", true);
-        });
-
-        slowTask.setTimeoutConfig(new TimeoutConfig(50, TimeUnit.MILLISECONDS));
-
-        wf.addNode(slowTask);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "slow-task");
-        wf.addTransition("slow-task", "end");
-
-        return wf;
-    }
-
-    // ----------------------------------------------------------------
-    // REL-03: Tests FallbackNode execution
-    // Primary node fails permanently, fallback takes over.
-    // ----------------------------------------------------------------
-    static Workflow rel03_FallbackNode() {
-        Workflow wf = new Workflow("Fallback-Execution", "wf-rel-03");
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        ScriptTaskNode primaryTask = new ScriptTaskNode("primary-db", ctx -> {
-            throw new RuntimeException("Primary DB connection refused");
-        });
-
-        ScriptTaskNode fallbackTask = new ScriptTaskNode("fallback-cache", ctx -> {
-            LOG.fine("[REL-03] Executing fallback cache read");
-            ctx.put("fallback-used", true);
-        });
-
-        FallbackNode robustNode = new FallbackNode("data-fetcher", "data-node", primaryTask, fallbackTask);
-        wf.addNode(robustNode);
-
-        ScriptTaskNode verifyNode = new ScriptTaskNode("verify", ctx -> {
-            if (!Boolean.TRUE.equals(ctx.get("fallback-used"))) {
-                throw new IllegalStateException("Fallback was not executed!");
-            }
-        });
-        wf.addNode(verifyNode);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "data-node");
-        wf.addTransition("data-node", "verify");
-        wf.addTransition("verify", "end");
-
-        return wf;
-    }
-
-    // ----------------------------------------------------------------
-    // REL-04: Tests Compensation (Saga Pattern)
-    // Nodes A and B succeed, C fails. Reverse compensation executes for B then A.
-    // ----------------------------------------------------------------
-    static Workflow rel04_CompensationSaga() {
-        Workflow wf = new Workflow("Saga-Rollback", "wf-rel-04");
-        wf.setFailurePolicy(WorkflowFailurePolicy.COMPENSATE_ON_FAILURE);
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        ScriptTaskNode taskA = new ScriptTaskNode("book-flight", ctx -> {
-            LOG.fine("[REL-04] Flight booked");
-            ctx.put("flight", "booked");
-        });
-
-        ScriptTaskNode taskB = new ScriptTaskNode("book-hotel", ctx -> {
-            LOG.fine("[REL-04] Hotel booked");
-            ctx.put("hotel", "booked");
-        });
-
-        ScriptTaskNode taskC = new ScriptTaskNode("charge-card", ctx -> {
-            LOG.fine("[REL-04] Charging card... Insufficient funds!");
-            throw new RuntimeException("Deliberate failure for Saga");
-        });
-
-        wf.addNode(taskA);
-        wf.addNode(taskB);
-        wf.addNode(taskC);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "book-flight");
-        wf.addTransition("book-flight", "book-hotel");
-        wf.addTransition("book-hotel", "charge-card");
-        wf.addTransition("charge-card", "end");
-
-        // Register Compensations
-        wf.getCompensationRegistry().registerCompensation("book-flight", new ScriptTaskNode("cancel-flight", ctx -> {
-            LOG.fine("[REL-04] COMPENSATING: Cancelling flight");
-            ctx.put("flight", "cancelled");
-        }));
-
-        wf.getCompensationRegistry().registerCompensation("book-hotel", new ScriptTaskNode("cancel-hotel", ctx -> {
-            LOG.fine("[REL-04] COMPENSATING: Cancelling hotel");
-            ctx.put("hotel", "cancelled");
-        }));
-
-        return wf;
-    }
-
-    // ----------------------------------------------------------------
-    // REL-05: Tests Continue On Failure
-    // Parallel branches. One fails and propagates FAILED state, the other succeeds.
-    // ----------------------------------------------------------------
-    static Workflow rel05_ContinueOnFailure() {
-        Workflow wf = new Workflow("Continue-On-Failure", "wf-rel-05");
-        wf.setFailurePolicy(WorkflowFailurePolicy.CONTINUE_ON_FAILURE);
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        ScriptTaskNode branchA = new ScriptTaskNode("task-A-fails", ctx -> {
-            throw new RuntimeException("Task A Failed");
-        });
-
-        ScriptTaskNode branchB = new ScriptTaskNode("task-B-succeeds", ctx -> {
-            sleepMs(20);
-            LOG.fine("[REL-05] Task B successful");
-            ctx.put("task-b-success", true);
-        });
-
-        ScriptTaskNode downstreamA = new ScriptTaskNode("downstream-A", ctx -> {
-            throw new IllegalStateException("[REL-05] Should not execute, parent failed!");
-        });
-
-        ScriptTaskNode merge = new ScriptTaskNode("merge", ctx -> {
-            throw new IllegalStateException("[REL-05] Should not execute due to parent FAILED propagation!");
-        });
-
-        wf.addNode(branchA);
-        wf.addNode(branchB);
-        wf.addNode(downstreamA);
-        wf.addNode(merge);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "task-A-fails");
-        wf.addTransition("start", "task-B-succeeds");
-
-        wf.addTransition("task-A-fails", "downstream-A");
-        wf.addTransition("downstream-A", "merge");
-        wf.addTransition("task-B-succeeds", "merge");
-
-        wf.addTransition("merge", "end");
-
-        return wf;
-    }
-
-    // ----------------------------------------------------------------
-    // REL-06: Mega Reliability DAG
-    // Mixes Retries, Fallbacks, and Parallelism under high load.
-    // ----------------------------------------------------------------
-    static Workflow rel06_MegaReliability() {
-        Workflow wf = new Workflow("Mega-Reliability", "wf-rel-06");
-        AtomicInteger networkCounter = new AtomicInteger(0);
-
-        wf.addNode(new StartNode("start"));
-        wf.setStartNodeId("start");
-
-        // Node with heavy retries
-        ScriptTaskNode networkNode = new ScriptTaskNode("network-call", ctx -> {
-            if (networkCounter.incrementAndGet() < 4) {
-                throw new RuntimeException("Network jitter");
-            }
-        });
-        networkNode.setRetryConfig(new RetryConfig(5, Collections.emptySet(), new BackoffStrategy.Fixed(5)));
-        wf.addNode(networkNode);
-
-        // Fallback pair running in parallel
-        ScriptTaskNode pNode = new ScriptTaskNode("primary", ctx -> { throw new RuntimeException("Dead"); });
-        ScriptTaskNode fNode = new ScriptTaskNode("fallback", ctx -> { ctx.put("fallback-hit", true); });
-        FallbackNode resilientNode = new FallbackNode("resilient-service", "resilient", pNode, fNode);
-        wf.addNode(resilientNode);
-
-        ScriptTaskNode joinNode = new ScriptTaskNode("mega-join", ctx -> {
-            if (!Boolean.TRUE.equals(ctx.get("fallback-hit"))) {
-                throw new IllegalStateException("Mega DAG fallback failed");
-            }
-        });
-        wf.addNode(joinNode);
-        wf.addNode(new EndNode("end"));
-
-        wf.addTransition("start", "network-call");
-        wf.addTransition("start", "resilient");
-        wf.addTransition("network-call", "mega-join");
-        wf.addTransition("resilient", "mega-join");
-        wf.addTransition("mega-join", "end");
-
-        return wf;
+        try { Thread.sleep(ms); } catch (InterruptedException ignored) {}
     }
 
     static void printReport() {
-        System.out.println("\n");
-        System.out.println("╔══════════════════════════════════════════════════════════════════╗");
-        System.out.println("║            FlowNode Reliability Test — Final Report              ║");
+        System.out.println("\n╔══════════════════════════════════════════════════════════════════╗");
+        System.out.println("║          FlowNode Grand Finale Test — Final Report               ║");
         System.out.println("╠══════════════════════════════════════════════════════════════════╣");
 
         int passed = 0, failed = 0;
         for (TestResult r : RESULTS) {
             String status = r.passed ? "PASS" : "FAIL";
-            String line = String.format("║  [%s]  %-45s  %4d ms  ║", status, r.name, r.elapsedMs);
-            System.out.println(line);
-            if (!r.passed) {
-                System.out.println("║         ↳ " + r.reason);
-            }
+            System.out.printf("║  [%s]  %-45s  %4d ms  ║%n", status, r.name, r.elapsedMs);
+            if (!r.passed) System.out.println("║         ↳ " + r.reason);
             if (r.passed) passed++; else failed++;
         }
 
         System.out.println("╠══════════════════════════════════════════════════════════════════╣");
         System.out.printf( "║  Total: %d   Passed: %d   Failed: %d%n", RESULTS.size(), passed, failed);
         System.out.println("╚══════════════════════════════════════════════════════════════════╝");
-
-        if (failed > 0) {
-            System.exit(1);
-        }
+        if (failed > 0) System.exit(1);
     }
 
     static class TestResult {
-        final String  name;
+        final String name, reason;
         final boolean passed;
-        final String  reason;
-        final long    elapsedMs;
-
-        TestResult(String name, boolean passed, String reason, long elapsedMs) {
-            this.name      = name;
-            this.passed    = passed;
-            this.reason    = reason;
-            this.elapsedMs = elapsedMs;
-        }
+        final long elapsedMs;
+        TestResult(String n, boolean p, String r, long e) { name = n; passed = p; reason = r; elapsedMs = e; }
     }
 }

@@ -9,6 +9,10 @@ public class CancellationToken {
         cancelled.set(true);
     }
 
+    public void reset() {
+        cancelled.set(false);
+    }
+
     public boolean isCancelled() {
         return cancelled.get();
     }

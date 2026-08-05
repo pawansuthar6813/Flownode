@@ -1,19 +1,27 @@
 package com.flownode.backend.core.execution.context;
 
 import com.flownode.backend.core.state.NodeState;
-import java.util.ArrayList;
+import com.flownode.backend.core.execution.engine.EngineServices;
+
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
+/**
+ * The shared blackboard for a workflow execution, now including trace context
+ * for distributed observability.
+ */
 public class WorkflowExecutionContext {
     private final String workflowId;
+    private EngineServices engineServices;
 
     private final Map<String, Object> data = new ConcurrentHashMap<>();
     private final Map<String, NodeState> nodeStates = new ConcurrentHashMap<>();
     private final Map<String, Boolean> conditionResults = new ConcurrentHashMap<>();
+    private final Map<String, String> traceContext = new ConcurrentHashMap<>();
 
     private final CancellationToken cancellationToken = new CancellationToken();
     private final Map<String, List<NodeFailureRecord>> failureRecords = new ConcurrentHashMap<>();
@@ -22,6 +30,9 @@ public class WorkflowExecutionContext {
     public WorkflowExecutionContext(String workflowId) {
         this.workflowId = workflowId;
     }
+
+    public void setEngineServices(EngineServices engineServices) { this.engineServices = engineServices; }
+    public EngineServices getEngineServices() { return engineServices; }
 
     public void put(String key, Object val) { data.put(key, val); }
     public Object get(String key) { return data.get(key); }
@@ -40,6 +51,9 @@ public class WorkflowExecutionContext {
         return result;
     }
 
+    public void setTraceContext(Map<String, String> traceContext) { this.traceContext.putAll(traceContext); }
+    public Map<String, String> getTraceContext() { return Collections.unmodifiableMap(traceContext); }
+
     public CancellationToken getCancellationToken() { return cancellationToken; }
 
     public void addFailureRecord(String nodeId, NodeFailureRecord record) {
@@ -52,6 +66,17 @@ public class WorkflowExecutionContext {
 
     public void recordExecution(String nodeId) { executionOrder.add(nodeId); }
     public List<String> getExecutionOrder() { return Collections.unmodifiableList(executionOrder); }
-
     public String getWorkflowId() { return workflowId; }
+
+    // --- Persistence Exporters and Importers ---
+
+    public Map<String, Object> exportData() { return new HashMap<>(data); }
+    public Map<String, NodeState> exportNodeStates() { return new HashMap<>(nodeStates); }
+    public Map<String, Boolean> exportConditionResults() { return new HashMap<>(conditionResults); }
+    public Map<String, String> exportTraceContext() { return new HashMap<>(traceContext); }
+
+    public void importData(Map<String, Object> state) { if (state != null) data.putAll(state); }
+    public void importNodeStates(Map<String, NodeState> state) { if (state != null) nodeStates.putAll(state); }
+    public void importConditionResults(Map<String, Boolean> state) { if (state != null) conditionResults.putAll(state); }
+    public void importTraceContext(Map<String, String> context) { if (context != null) traceContext.putAll(context); }
 }

@@ -13,7 +13,7 @@ public class FallbackNode extends BaseNode {
     private final Node fallbackNode;
 
     public FallbackNode(String nodeName, String nodeId, Node primaryNode, Node fallbackNode) {
-        super(nodeName, nodeId, primaryNode.getNodeType());
+        super(nodeName, nodeId, NodeType.FALLBACK);
         this.primaryNode = primaryNode;
         this.fallbackNode = fallbackNode;
     }

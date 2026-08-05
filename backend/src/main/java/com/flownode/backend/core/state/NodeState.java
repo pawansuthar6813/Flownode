@@ -7,5 +7,6 @@ public enum NodeState {
     PENDING,
     COMPLETED,
     FAILED,
-    SKIPPED
+    SKIPPED,
+    WAITING
 }

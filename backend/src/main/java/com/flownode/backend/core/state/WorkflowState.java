@@ -5,5 +5,6 @@ public enum WorkflowState {
     PENDING,
     RUNNING,
     FAILED,
-    COMPLETED
+    COMPLETED,
+    WAITING
 }
